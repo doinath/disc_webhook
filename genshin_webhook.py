@@ -22,6 +22,11 @@ Optional environment variables
   NEWS_TYPES         HoYoLAB feed types, comma separated: 1=Notices,
                      2=Events, 3=Info (default "1,2")
   STATE_FILE         where seen items are remembered (default ./state.json)
+  FACEBOOK_PAGE      Facebook page name to follow (default "GenshinImpact")
+  FACEBOOK_RSS_URL   optional RSS/Atom feed of the page (e.g. from an RSS
+                     bridge). Recommended: much more reliable than scraping.
+                     If unset, the public page is scraped (best effort, and
+                     Facebook may block it).
 """
 
 import argparse
@@ -33,6 +38,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 CODES_URL = "https://hoyo-codes.seria.moe/codes?game=genshin"
@@ -42,6 +48,9 @@ NEWS_URL = (
 )
 REDEEM_URL = "https://genshin.hoyoverse.com/en/gift?code={code}"
 ARTICLE_URL = "https://www.hoyolab.com/article/{post_id}"
+FB_SCRAPE_URL = "https://mbasic.facebook.com/{page}?v=timeline"
+FB_POST_URL = "https://www.facebook.com/{page}/posts/{post_id}"
+FACEBOOK_BLUE = 0x1877F2
 
 # Discord rejects the default Python user agent, so send a normal one.
 USER_AGENT = "Mozilla/5.0 (compatible; GenshinDiscordWebhook/1.0)"
@@ -108,13 +117,15 @@ def load_state(path):
             "initialized": bool(s.get("initialized")),
             "codes": list(s.get("codes", [])),
             "posts": list(s.get("posts", [])),
+            "fb": list(s.get("fb", [])),
         }
     except (FileNotFoundError, ValueError):
-        return {"initialized": False, "codes": [], "posts": []}
+        return {"initialized": False, "codes": [], "posts": [], "fb": []}
 
 
 def save_state(path, state):
     state["posts"] = state["posts"][-MAX_SEEN:]
+    state["fb"] = state["fb"][-MAX_SEEN:]
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2)
@@ -189,6 +200,110 @@ def fetch_news(types):
     return posts
 
 
+def http_text(url, timeout=20):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "replace")
+
+
+def _fb_from_rss(feed_url, page):
+    """Parse an RSS 2.0 or Atom feed into post dicts."""
+    root = ET.fromstring(http_text(feed_url).encode("utf-8"))
+    posts = []
+    for el in root.iter():
+        tag = el.tag.split("}")[-1]
+        if tag not in ("item", "entry"):
+            continue
+        f = {c.tag.split("}")[-1]: c for c in el}
+        link = (f["link"].text or f["link"].get("href") or "") if "link" in f else ""
+        guid = (f["guid"].text if "guid" in f else None) or (
+            f["id"].text if "id" in f else None
+        )
+        pid = (guid or link).strip()
+        if not pid:
+            continue
+        body = ""
+        for k in ("description", "summary", "content", "encoded"):
+            if k in f and f[k].text:
+                body = f[k].text
+                break
+        title = (f["title"].text if "title" in f else "") or ""
+        ts = 0
+        for k in ("pubDate", "published", "updated"):
+            if k in f and f[k].text:
+                try:
+                    from email.utils import parsedate_to_datetime
+
+                    ts = int(parsedate_to_datetime(f[k].text).timestamp())
+                except (TypeError, ValueError):
+                    try:
+                        ts = int(
+                            datetime.fromisoformat(
+                                f[k].text.replace("Z", "+00:00")
+                            ).timestamp()
+                        )
+                    except ValueError:
+                        pass
+                break
+        img = re.search(r'<img[^>]+src="([^"]+)"', html.unescape(body))
+        posts.append(
+            {
+                "id": pid,
+                "title": clean_html(title, 200) or "New Facebook post",
+                "summary": clean_html(body),
+                "image": img.group(1) if img else "",
+                "url": link.strip()
+                or FB_POST_URL.format(page=page, post_id=pid),
+                "ts": ts,
+            }
+        )
+    posts.sort(key=lambda p: p["ts"], reverse=True)
+    return posts
+
+
+def _fb_from_scrape(page):
+    """Best-effort scrape of the public page. Facebook may block this."""
+    text = http_text(FB_SCRAPE_URL.format(page=page))
+    if "login" in text[:3000].lower() and "story_fbid" not in text:
+        raise RuntimeError("Facebook asked for a login (scraping blocked)")
+    pat = re.compile(r"(?:story_fbid=|/posts/)(pfbid\w+|\d+)")
+    hits = [(m.start(), m.group(1)) for m in pat.finditer(text)]
+    posts, seen = [], set()
+    for i, (pos, pid) in enumerate(hits):
+        if pid in seen:
+            continue
+        seen.add(pid)
+        end = hits[i + 1][0] if i + 1 < len(hits) else pos + 4000
+        tag_start = text.rfind("<", 0, pos)
+        chunk = text[max(0, pos - 3000) : max(tag_start, 0)]  # body precedes its link
+        summary = clean_html(chunk[-3000:], 300)
+        posts.append(
+            {
+                "id": pid,
+                "title": "New post on the Genshin Impact Facebook page",
+                "summary": summary,
+                "image": "",
+                "url": FB_POST_URL.format(page=page, post_id=pid),
+                "ts": 0,
+            }
+        )
+    if not posts:
+        raise RuntimeError("no posts found on the Facebook page (layout changed?)")
+    return posts
+
+
+def fetch_facebook(page, rss_url):
+    """Return Facebook posts, newest first: [{id,title,summary,image,url,ts}]"""
+    return _fb_from_rss(rss_url, page) if rss_url else _fb_from_scrape(page)
+
+
 # --------------------------------------------------------------------------
 # Discord message builders
 # --------------------------------------------------------------------------
@@ -222,6 +337,23 @@ def news_message(post, role_id):
         "description": post["summary"],
         "color": GENSHIN_BLUE,
         "footer": {"text": "Genshin Impact • HoYoLAB"},
+    }
+    if post["ts"]:
+        embed["timestamp"] = datetime.fromtimestamp(
+            post["ts"], timezone.utc
+        ).isoformat()
+    if post["image"]:
+        embed["image"] = {"url": post["image"]}
+    return with_ping({"embeds": [embed]}, role_id)
+
+
+def facebook_message(post, role_id):
+    embed = {
+        "title": post["title"][:256],
+        "url": post["url"],
+        "description": post["summary"],
+        "color": FACEBOOK_BLUE,
+        "footer": {"text": "Genshin Impact • Facebook"},
     }
     if post["ts"]:
         embed["timestamp"] = datetime.fromtimestamp(
@@ -290,6 +422,29 @@ def run_cycle(cfg, state):
         except Exception as e:
             print(f"[news] error: {e}", file=sys.stderr)
 
+    # ---- facebook ----
+    if cfg["facebook"]:
+        try:
+            posts = fetch_facebook(cfg["fb_page"], cfg["fb_rss"])
+            new = [p for p in posts if p["id"] not in state["fb"]]
+            if new and announce:
+                posted = 0
+                for p in reversed(new):
+                    if post_to_discord(
+                        cfg["webhook"], facebook_message(p, cfg["role"]), cfg["dry_run"]
+                    ):
+                        state["fb"].append(p["id"])
+                        posted += 1
+                        time.sleep(1.2)
+                print(f"[facebook] posted {posted} new")
+            elif new:
+                state["fb"].extend(p["id"] for p in reversed(new))
+                print(f"[facebook] first run: remembered {len(new)} existing (not posted)")
+            else:
+                print("[facebook] nothing new")
+        except Exception as e:  # never let Facebook break codes/news
+            print(f"[facebook] error: {e}", file=sys.stderr)
+
     if not cfg["dry_run"]:
         state["initialized"] = True
         save_state(cfg["state_file"], state)
@@ -309,6 +464,7 @@ def main():
     )
     ap.add_argument("--no-codes", action="store_true")
     ap.add_argument("--no-news", action="store_true")
+    ap.add_argument("--no-facebook", action="store_true")
     args = ap.parse_args()
 
     webhook = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
@@ -325,6 +481,9 @@ def main():
         ],
         "codes": not args.no_codes,
         "news": not args.no_news,
+        "facebook": not args.no_facebook,
+        "fb_page": os.environ.get("FACEBOOK_PAGE", "GenshinImpact").strip(),
+        "fb_rss": os.environ.get("FACEBOOK_RSS_URL", "").strip(),
         "dry_run": args.dry_run,
         "announce_existing": args.announce_existing,
     }
