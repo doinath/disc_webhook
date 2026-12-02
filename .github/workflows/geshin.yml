@@ -38,6 +38,7 @@ jobs:
         if: ${{ !inputs.test }}
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          FACEBOOK_RSS_URL: ${{ secrets.FACEBOOK_RSS_URL }}   # optional
         run: python genshin_webhook.py --once
 
       - name: Save state
